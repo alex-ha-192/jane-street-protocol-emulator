@@ -1,5 +1,7 @@
 # Asynchronous design
 
+> **Status: experimental, retained for reference.** Synchronous AMBA-based cores are the default (see `architecture.md`, `handshake.md` and `verification.md`). This asynchronous design is not expected to be the final implementation; it is kept in case it turns out to be useful later.
+
 How the protocol emulator's asynchronous logic is built and verified. See `architecture.md` for the block diagram.
 
 ## Approach

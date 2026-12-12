@@ -6,9 +6,9 @@ ICARUS entry for the Jane Street protocol emulator ASIC competition. Target: IHP
 
 The chip sits between a host and a set of external pins. Data from the host is encoded into protocol traffic on the pins, and traffic on the pins is decoded back into data for the host. Both directions pass through a programmable core, so new protocols are added by loading new programs, not by changing hardware.
 
-Every stage boundary inside the chip is a request/acknowledge token interface, and every buffer decouples its neighbours. The core internals are free to be asynchronous (the preferred experiment — see `async.md`) or clocked behind the same req/ack interfaces if the flow or the schedule demands it; nothing outside a core changes when that choice changes.
+Every stage boundary inside the chip is a bus interface, and every buffer decouples its neighbours. The cores are synchronous by default and expose AMBA bus interfaces; the exact AMBA variants are TBD at spec freeze. The asynchronous req/ack click-stage design in `async.md` is retained as an experiment, but it is not expected to be the final implementation. Nothing outside a core assumes the core internal style.
 
-Clocks appear only where the chip meets something with its own time base: the host link, the flash port, the SRAM macros and the pins.
+Clocks appear at the synchronous cores, which run from a chip clock by default, and wherever the chip meets something with its own time base: the host link, the flash port, the SRAM macros and the pins.
 
 The chip is a **store-and-forward gateway**. It captures a frame off the wire, parses it into the host-link format (see `host-link-format.md`), and hands it to the host. The host — an RP2350 running firmware written once, against that format — decides the response and sends it back. The chip converts the reply into wire format and puts it on the wire with correct timing. A new protocol is a new chip program; the host firmware does not change.
 
@@ -20,8 +20,8 @@ flowchart LR
     HIB["Input buffer<br/>from host"]
     LOAD["Loader<br/>flash port"]
     HOB["Output buffer<br/>to host"]
-    ENC["<b>Encoder</b><br/>core<br/>SRAM req/ack controller<br/>SRAM-E"]
-    DEC["<b>Decoder</b><br/>core<br/>SRAM req/ack controller<br/>SRAM-D"]
+    ENC["<b>Encoder</b><br/>core<br/>SRAM controller<br/>SRAM-E"]
+    DEC["<b>Decoder</b><br/>core<br/>SRAM controller<br/>SRAM-D"]
     ACC["Acceleration blocks"]
     POB["Output buffer<br/>to pin side"]
     PIB["Input buffer<br/>from pin side"]
@@ -29,8 +29,8 @@ flowchart LR
     PINS[["Pins<br/>8 in, 8 out, 8 bidir"]]
 
     HOST -->|host link| HIB
-    HIB ==>|req/ack| ENC
-    ENC ==>|req/ack| POB
+    HIB ==>|AMBA| ENC
+    ENC ==>|AMBA| POB
     POB --> PIF
 
     HOST -->|flash| LOAD
@@ -42,14 +42,14 @@ flowchart LR
     DEC -.->|"ACK flags"| PIF
 
     HOST ---|"◀ host link"| HOB
-    HOB ===|"◀ req/ack"| DEC
-    DEC ===|"◀ req/ack"| PIB
+    HOB ===|"◀ AMBA"| DEC
+    DEC ===|"◀ AMBA"| PIB
     PIB ---|"◀"| PIF
 
     PIF <--> PINS
 ```
 
-Thick lines are req/ack token buses. The top row is the transmit path and runs left to right. The bottom row is the receive path and runs right to left, marked ◀; it is drawn without arrowheads because Mermaid cannot draw a right-to-left arrow without breaking the layout. Dotted links are not data paths: pin-interface configuration written at load time, timing-critical ACK flags from the decoder, and shared acceleration blocks.
+Thick lines are AMBA buses. The top row is the transmit path and runs left to right. The bottom row is the receive path and runs right to left, marked ◀; it is drawn without arrowheads because Mermaid cannot draw a right-to-left arrow without breaking the layout. Dotted links are not data paths: pin-interface configuration written at load time, timing-critical ACK flags from the decoder, and shared acceleration blocks.
 
 ## Data paths
 
@@ -57,7 +57,7 @@ Thick lines are req/ack token buses. The top row is the transmit path and runs l
 
 **Receive:** Pins → pin interface → input buffer (from pin side) → decoder → output buffer (to host) → host. The pin interface captures a wire frame; the decoder's program decodes the line code, checks the CRC, matches addresses, and emits a host-link frame.
 
-**Programming:** Host → loader → SRAM req/ack controller → SRAM-E or SRAM-D, each written separately. The loader also writes the pin interface's timing and mode registers, so loading a protocol configures the cores and the wire engines together.
+**Programming:** Host → loader → SRAM controller → SRAM-E or SRAM-D, each written separately. The loader also writes the pin interface's timing and mode registers, so loading a protocol configures the cores and the wire engines together.
 
 Every data path passes through a coder. Nothing goes from a buffer to the pins, or from the pins to the host, without an encoder or decoder in between.
 
@@ -71,15 +71,15 @@ Line codes — NRZ, NRZI, bit stuffing, Manchester — live in the programs, not
 
 **Host.** RP2350 on the Tiny Tapeout demo board. Owns protocol semantics: receives host-link frames and events, decides the response, sends it back, and loads programs. Its firmware is written against the host-link format and does not change when protocols are added.
 
-**Host-side buffers.** An input buffer holding data from the host and an output buffer holding data for the host. Both carry host-link frames wrapped in host-link transport framing (see `host-link-format.md`). They are the synchronisation boundary between the host's timing and the chip side: a host-timed port on one side, a req/ack port on the other.
+**Host-side buffers.** An input buffer holding data from the host and an output buffer holding data for the host. Both carry host-link frames wrapped in host-link transport framing (see `host-link-format.md`). They are the synchronisation boundary between the host's timing and the chip side: a host-timed port on one side, an AMBA port on the other.
 
 **Loader.** Flash port from the host to the two program memories and the pin interface configuration. Writes SRAM-E and SRAM-D independently, and writes the pin interface's timing and mode registers as part of loading a protocol.
 
-**Encoder.** A core, an SRAM req/ack controller and SRAM-E. The core runs its program from SRAM-E, translating host-link frames from the host-side input buffer into wire-format frames for the pin-side output buffer.
+**Encoder.** A core, an SRAM controller and SRAM-E. The core runs its program from SRAM-E, translating host-link frames from the host-side input buffer into wire-format frames for the pin-side output buffer.
 
-**Decoder.** A core, an SRAM req/ack controller and SRAM-D. The core runs its program from SRAM-D, parsing captured wire frames from the pin-side input buffer into host-link frames for the host-side output buffer. While a frame is still streaming it makes the link-layer decisions that must beat the host round trip — CRC check, address match — and flags them to the pin interface in time for the ACK slot.
+**Decoder.** A core, an SRAM controller and SRAM-D. The core runs its program from SRAM-D, parsing captured wire frames from the pin-side input buffer into host-link frames for the host-side output buffer. While a frame is still streaming it makes the link-layer decisions that must beat the host round trip — CRC check, address match — and flags them to the pin interface in time for the ACK slot.
 
-**SRAM req/ack controller.** One per coder. Wraps the SRAM macro in a request/acknowledge interface, so the core can fetch from it and the loader can write to it through the same handshake. The loader writes only while the core is held in reset, so the two never compete: the controller contains a mux, not an arbiter.
+**SRAM controller.** One per coder. Wraps the SRAM macro in an AMBA interface, so the core can fetch from it and the loader can write to it through the same bus. The loader writes only while the core is held in reset, so the two never compete: the controller contains a mux, not an arbiter.
 
 **Acceleration blocks.** Shared hardware for common operations such as checksums and CRCs. Preferred: pin each block to one core — generation to the encoder, checking to the decoder — so no arbitration is needed.
 
@@ -96,7 +96,7 @@ Line codes — NRZ, NRZI, bit stuffing, Manchester — live in the programs, not
 
 ## Buses
 
-**Req/ack token buses** at every internal boundary (the circuit style behind them — click stages today, possibly clocked later — is confined to `async.md`):
+**AMBA buses** at every internal boundary. The exact AMBA variants are TBD at spec freeze; the asynchronous req/ack click-stage experiment is confined to `async.md`:
 
 | Bus | Traffic |
 |---|---|
@@ -104,13 +104,13 @@ Line codes — NRZ, NRZI, bit stuffing, Manchester — live in the programs, not
 | Encoder ⇄ output buffer (to pin side) | Wire-format frames for the pins |
 | Input buffer (from pin side) ⇄ decoder | Captured wire frames |
 | Decoder ⇄ output buffer (to host) | Host-link frames for the host |
-| Core ⇄ SRAM req/ack controller | Instruction fetches |
-| Loader ⇄ SRAM req/ack controller | Program writes, quiescent at run time |
+| Core ⇄ SRAM controller | Instruction fetches |
+| Loader ⇄ SRAM controller | Program writes, quiescent at run time |
 | Coder ⇄ pinned acceleration block | Accelerator calls |
 
-The decoder → pin-interface ACK-flag path is not a token bus: it is a small set of timing-critical control signals across the same boundary (see Deadline ownership).
+The decoder → pin-interface ACK-flag path is not an AMBA bus: it is a small set of timing-critical control signals across the same boundary (see Deadline ownership).
 
-**Timed buses** (clocked or externally timed, synchronisers at each crossing):
+**Timed buses** (externally timed, synchronisers at each crossing):
 
 | Bus | Timing | Traffic |
 |---|---|---|
@@ -118,7 +118,7 @@ The decoder → pin-interface ACK-flag path is not a token bus: it is a small se
 | Host → loader | Host-timed flash protocol | Program images for SRAM-E and SRAM-D, and pin-interface configuration |
 | SRAM controller ↔ SRAM macro | Timed SRAM cycles | Instruction fetch reads at run time; program writes at load time; never both at once |
 | Pin-side buffers ⇄ pin engines | Protocol timing | Wire frames serialised at the wire rate; samples captured at the sample points |
-| Coder ⇄ shared acceleration block | Clocked arbiter, if ever needed | Accelerator requests, 2–3 cycles each |
+| Coder ⇄ shared acceleration block | AMBA arbitration, if ever needed | Accelerator requests, 2–3 cycles each |
 
 ## Deadline ownership
 
@@ -134,11 +134,11 @@ Per protocol: UART works in any role; SPI works as master and preload-only as sl
 
 ## Handshaking
 
-Blocks pass data with request/acknowledge handshakes. A sender raises request when data is valid. The receiver raises acknowledge once it has taken the data. Each buffer decouples the stages on either side of it, so a slow stage stalls only its neighbours.
+Blocks pass data over AMBA buses. The cores are synchronous and drive or accept the chosen AMBA interfaces; each buffer decouples the stages on either side of it, so a slow stage stalls only its neighbours. The exact AMBA variants are TBD at spec freeze. The async req/ack variant in `async.md` is not the default.
 
-The SRAM macros are not handshaking parts, so each coder reaches its SRAM through an SRAM req/ack controller that turns a request into a timed SRAM access and acknowledges when the data is ready.
+The SRAM macros are not AMBA parts, so each coder reaches its SRAM through an SRAM controller that turns an AMBA access into a timed SRAM access and completes the transfer when the data is ready.
 
-The core side of the chip also meets clocked or externally timed logic at the host interface and at the pin interface. Both need synchronisation at the boundary. The full bus list is above.
+The cores are clocked by default, and the core side of the chip also meets externally timed logic at the host interface and at the pin interface. Both crossings need synchronisation at the boundary. The full bus list is above.
 
 ## Instruction sets
 

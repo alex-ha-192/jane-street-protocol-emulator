@@ -25,7 +25,7 @@ Work starts Sunday 13 December 2026. Submission closes Monday 18 January 2027.
 
 | Date | Milestone | Gate |
 |---|---|---|
-| Wed 16 Dec | Spec frozen | Block diagram, host link format, ISA and pin map agreed. SRAM macro choice confirmed. |
+| Wed 16 Dec | Spec frozen | Block diagram, host link format, ISA, pin map, core style and AMBA bus family agreed. SRAM macro choice confirmed. |
 | Wed 23 Dec | First program runs | One core, flashed over the loader, sends UART through the buffers and pin interface in simulation. |
 | Tue 5 Jan | Baseline complete | Encoder and decoder together. UART, SPI and I2C pass in simulation. Full design passes precheck. |
 | Mon 11 Jan | Feature freeze | Timing met after place and route. Gate-level simulation passes. Anything unfinished is cut. |

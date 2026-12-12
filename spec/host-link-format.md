@@ -39,5 +39,5 @@ Canonicalise at the level the wire naturally delimits: an I2C transaction (with 
 
 ## Open
 
-Field widths, the kind list, the transport framing and byte order: agree at spec freeze (16 Dec, see `timeline.md`).
+Field widths, the kind list, the transport framing, byte order and the host-link AMBA variant: agree at spec freeze (16 Dec, see `timeline.md`).
 
