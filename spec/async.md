@@ -119,7 +119,8 @@ If a clock is not available at a sharing point, use a cross-coupled NAND mutex f
 The asynchronous domain meets clocked or externally timed logic at:
 
 - **The host interface.** Host-side buffers cross between the host's timing and the async domain.
-- **The pin interface.** It is a separate state machine with its own timing towards the pads.
+- **The pin interface.** A bank of timed serializer and capturer engines with programmable dividers and mode registers, written by the loader at program time (see `architecture.md`). Its timing towards the pads is the emulated protocol's, not a chip clock.
+- **The decoder → engine flag path.** CRC and address-match results must reach the engines before the ACK slot — one bit time, roughly 1 µs at 1 Mbps CAN. Whatever the core's internal style, this is the one place where core latency feeds a wire deadline: it is on the block diagram and in the verification plan.
 - **Clocked arbiters**, if any.
 
 Each crossing uses synchronisers on the signals entering a clocked domain. Reset is distributed synchronously and released through a synchroniser.
@@ -154,7 +155,7 @@ Manchester's AMULET processors ran ARM code asynchronously. AMULET1 used 2-phase
 
    A watchdog fails the test if a request goes unacknowledged for longer than a set time, which catches deadlock.
 
-3. **Scoreboard against reference models.** A Python model of each core's instruction set runs the same program, and the test compares the sequence of outputs. Async logic has no cycle count, so the check is on order and values, not timing.
+3. **Scoreboard against reference models.** A Python model of each core's instruction set runs the same program, and the test compares the sequence of outputs. Async logic has no cycle count, so the check is on order and values, not timing. For each protocol, a reference converter maps a wire frame to the expected host-link frame and back (see `host-link-format.md`), so the comparison is on host-link frames, not raw pin samples.
 
 4. **Gate-level simulation with real delays** at the fast and slow corners. This is the only test that catches a matched delay that is too short or was removed by synthesis.
 
