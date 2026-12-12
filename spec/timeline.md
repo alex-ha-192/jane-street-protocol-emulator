@@ -1,5 +1,11 @@
 # Protocol emulator: timeline
 
+## Note
+
+This isn't set in stone by any means.
+
+## Deadlines
+
 Work starts Sunday 13 December 2026. Submission closes Monday 18 January 2027.
 
 ## Phases
