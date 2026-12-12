@@ -1,0 +1,5 @@
+# Cline harness rules
+- **File I/O via Cline Tools Only:** ALWAYS read, create, and edit files using Cline's native tools (`read_file`, `replace_in_file`, `write_to_file`).
+- **No Shell File Manipulation:** NEVER use `execute_command` with `cat`, `head`, `tail`, `sed`, `awk`, `perl`, `python`, `echo >`, or heredocs (`<< EOF`) to inspect or modify source/RTL files. Reserve `execute_command` strictly for simulation, linting, synthesis, and git inspection (`verilator`, `iverilog`, `vvp`, `yosys`, `make`, `git status`).
+- **Targeted Edits:** Prefer `replace_in_file` with minimal, exact `SEARCH/REPLACE` blocks over `write_to_file` on existing RTL modules to minimize output tokens and avoid accidental port/signal drops.
+- **Read Once:** Do not re-read files already present in the current conversation context unless an external build script modified them.
