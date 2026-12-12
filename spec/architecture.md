@@ -37,9 +37,9 @@ flowchart LR
     LOAD -->|SRAM-E| ENC
     LOAD -->|SRAM-D| DEC
     LOAD -.->|config| PIF
-    ENC <-.-> ACC
-    DEC <-.-> ACC
-    DEC -.->|"ACK flags"| PIF
+    ENC ===|AMBA| ACC
+    DEC ===|AMBA| ACC
+    DEC -.->|"auto-ACK control"| PIF
 
     HOST ---|"◀ host link"| HOB
     HOB ===|"◀ AMBA"| DEC
@@ -49,7 +49,7 @@ flowchart LR
     PIF <--> PINS
 ```
 
-Thick lines are AMBA buses. The top row is the transmit path and runs left to right. The bottom row is the receive path and runs right to left, marked ◀; it is drawn without arrowheads because Mermaid cannot draw a right-to-left arrow without breaking the layout. Dotted links are not data paths: pin-interface configuration written at load time, timing-critical ACK flags from the decoder, and shared acceleration blocks.
+Thick lines are AMBA buses. The top row is the transmit path and runs left to right. The bottom row is the receive path and runs right to left, marked ◀; it is drawn without arrowheads because Mermaid cannot draw a right-to-left arrow without breaking the layout. Dotted links are not data paths: pin-interface configuration written at load time and timing-critical auto-ACK control from the decoder.
 
 ## Data paths
 
@@ -77,17 +77,17 @@ Line codes — NRZ, NRZI, bit stuffing, Manchester — live in the programs, not
 
 **Encoder.** A core, an SRAM controller and SRAM-E. The core runs its program from SRAM-E, translating host-link frames from the host-side input buffer into wire-format frames for the pin-side output buffer.
 
-**Decoder.** A core, an SRAM controller and SRAM-D. The core runs its program from SRAM-D, parsing captured wire frames from the pin-side input buffer into host-link frames for the host-side output buffer. While a frame is still streaming it makes the link-layer decisions that must beat the host round trip — CRC check, address match — and flags them to the pin interface in time for the ACK slot.
+**Decoder.** A core, an SRAM controller and SRAM-D. The core runs its program from SRAM-D, parsing captured wire frames from the pin-side input buffer into host-link frames for the host-side output buffer. While a frame is still streaming it makes the link-layer decisions that must beat the host round trip — CRC check, address match — and hands the resulting status bits to the pin interface in time for the ACK slot.
 
 **SRAM controller.** One per coder. Wraps the SRAM macro in an AMBA interface, so the core can fetch from it and the loader can write to it through the same bus. The loader writes only while the core is held in reset, so the two never compete: the controller contains a mux, not an arbiter.
 
-**Acceleration blocks.** Shared hardware for common operations such as checksums and CRCs. Preferred: pin each block to one core — generation to the encoder, checking to the decoder — so no arbitration is needed.
+**Acceleration blocks.** Shared hardware for common operations such as checksums and CRCs. Preferred: pin each block to one core — generation to the encoder, checking to the decoder — so no arbitration is needed. Either way, accelerator calls use the AMBA bus.
 
 **Pin-side buffers.** An output buffer holding wire-format frames on their way to the pins and an input buffer holding captured frames from the pins. Frames are handed over whole; the decoder can start relaying a frame to the host before it has fully arrived. Raw capture (sniffer mode) is the sizing case.
 
 **Pin interface.** Timed engines towards the pads plus a configuration bank: per timing channel, enable, mode, divisor, sample phase, open-drain enables and pin assignment; two or three independent channels so several protocols can run at once. The engines are generic serializers and capturers with no protocol semantics. The reactions that cannot be pre-computed are fixed engine modes:
 
-- **Auto-ACK on a core flag.** Assert the I2C address ACK or the CAN ACK slot only when the decoder flagged the frame good — a decision the host is structurally too late to make.
+- **Auto-ACK on decoder status.** Assert the I2C address ACK or the CAN ACK slot only when the decoder's link-status bits say the frame is good — a decision the host is structurally too late to make.
 - **Stretch-until-token.** As I2C slave, hold SCL low until the next byte arrives through the whole chain, turning the host round trip into an elastic deadline.
 - **Background events.** For example auto-SOF keep-alive in USB host mode.
 - **Abort-on-readback.** Compare the bus at the sample point; if it disagrees with what is being sent (CAN-style arbitration), kill the shift and hand over to the capture side.
@@ -106,9 +106,9 @@ Line codes — NRZ, NRZI, bit stuffing, Manchester — live in the programs, not
 | Decoder ⇄ output buffer (to host) | Host-link frames for the host |
 | Core ⇄ SRAM controller | Instruction fetches |
 | Loader ⇄ SRAM controller | Program writes, quiescent at run time |
-| Coder ⇄ pinned acceleration block | Accelerator calls |
+| Coder ⇄ acceleration blocks | AMBA call/response; exact variant TBD at spec freeze |
 
-The decoder → pin-interface ACK-flag path is not an AMBA bus: it is a small set of timing-critical control signals across the same boundary (see Deadline ownership).
+The decoder → pin-interface auto-ACK control path is not an AMBA bus: it is a small set of timing-critical control bits that tell the engines whether to ACK, NAK or abort, and it has to beat the ACK-slot deadline (see Deadline ownership).
 
 **Timed buses** (externally timed, synchronisers at each crossing):
 
@@ -118,7 +118,6 @@ The decoder → pin-interface ACK-flag path is not an AMBA bus: it is a small se
 | Host → loader | Host-timed flash protocol | Program images for SRAM-E and SRAM-D, and pin-interface configuration |
 | SRAM controller ↔ SRAM macro | Timed SRAM cycles | Instruction fetch reads at run time; program writes at load time; never both at once |
 | Pin-side buffers ⇄ pin engines | Protocol timing | Wire frames serialised at the wire rate; samples captured at the sample points |
-| Coder ⇄ shared acceleration block | AMBA arbitration, if ever needed | Accelerator requests, 2–3 cycles each |
 
 ## Deadline ownership
 
@@ -127,10 +126,10 @@ The gateway works because every wire obligation is owned by a tier fast enough t
 | Deadline scale | Owner | Examples |
 |---|---|---|
 | Bit time, ~0.1–1 µs | Pin engines | Auto-ACK, abort-on-readback, stretching |
-| Bit time to host round trip, ~10–100 µs | Core programs (link layer) | CRC check → ACK flag, address match, framing |
+| Bit time to host round trip, ~10–100 µs | Core programs (link layer) | CRC check → auto-ACK control, address match, framing |
 | Slower than the round trip | Host MCU (semantics) | What frame to send, protocol state |
 
-Per protocol: UART works in any role; SPI works as master and preload-only as slave; I2C works in any role given on-chip address match and stretch-until-token; CAN works as a node given on-chip CRC→ACK; a 10BASE-T station works, as there is no link-level reply deadline; USB works as host or sniffer, but device mode cannot answer within turnaround, so it is out of scope.
+Per protocol: UART works in any role; SPI works as master and preload-only as slave; I2C works in any role given on-chip address match and stretch-until-token; CAN works as a node given on-chip CRC→auto-ACK; a 10BASE-T station works, as there is no link-level reply deadline; USB works as host or sniffer, but device mode cannot answer within turnaround, so it is out of scope.
 
 ## Handshaking
 
