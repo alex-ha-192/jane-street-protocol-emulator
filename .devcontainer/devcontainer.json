@@ -18,7 +18,7 @@
     }
   },
   "features": {
-    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+    "ghcr.io/devcontainers/features/docker-in-docker:4.1.4": {
       "moby": true,
       "azureDnsAutoDetection": true,
       "version": "latest",
@@ -26,5 +26,5 @@
     }
   },
   "postCreateCommand": "echo 'source /ttsetup/venv/bin/activate' >> ~/.bashrc",
-  "postStartCommand": "/ttsetup/copy_tt_support_tools.sh"
+  "postStartCommand": "git submodule update --init tt"
 }

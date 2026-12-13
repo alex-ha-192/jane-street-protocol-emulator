@@ -27,3 +27,12 @@ RUN umask 022 && \
 
 # Install LibreLane
 RUN /ttsetup/venv/bin/pip install librelane==3.0.0.dev44
+
+# Install OSS CAD Suite (sby, yosys, solvers)
+ARG OSS_CAD_DATE=2026-10-25
+RUN D=$(echo ${OSS_CAD_DATE} | tr -d -) && \
+    curl -fL https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_DATE}/oss-cad-suite-linux-x64-${D}.tgz | \
+    tar zxf - -C /opt
+
+# Appended, so the iverilog and verilator installed above still take priority
+ENV PATH="${PATH}:/opt/oss-cad-suite/bin"
