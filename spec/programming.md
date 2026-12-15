@@ -1,18 +1,23 @@
 # Programming model
 
-The chip is programmed through a loadable profile containing CPU programs, timed-engine
-microcode, accelerator configuration, and pin/timing configuration. Hardware supplies
-generic primitives; all protocol behaviour is expressed in software.
+[`architecture.svg`](architecture.svg) is the canonical block diagram. The chip is
+programmed through a loadable profile containing CPU programs, timed-engine microcode,
+accelerator configuration, pin/timing configuration, the `host_packet_format` descriptor
+and the `pin_fifo_format` descriptor. Hardware supplies generic primitives;
+all protocol behaviour and both packet-format interpretations are expressed in software.
 
-This document defines the programming contracts. Exact instruction encodings and
-binary profile layouts remain open until the ISA is frozen.
+**No CPU or Pin FSM instruction encoding is frozen yet.** Everything below describes
+required workload/contract categories and candidate implementation ideas until the ISA
+and format schema are frozen.
 
 ## Processor organisation
 
 ### Encoder CPU
 
-The encoder CPU consumes host commands and performs TX-side protocol processing:
+The Encoder CPU consumes host packets on Host Outgoing and performs TX-side protocol
+processing:
 
+- interpret the profile-configured host packet format;
 - interpret protocol-defined command payloads;
 - extract and construct fields;
 - order payload data;
@@ -25,27 +30,29 @@ It does not bit-bang non-deterministic software loops to meet a wire deadline.
 
 ### Decoder CPU
 
-The decoder CPU consumes captured RX streams and events:
+The Decoder CPU consumes captured entries from RX FIFO and events in the profile's
+`pin_fifo_format`:
 
-- parse incrementally;
+- parse incrementally according to the loaded wire protocol;
 - remove framing and escapes;
 - reconstruct fields;
 - validate lengths and checksums;
 - maintain link state;
-- emit host messages and outcomes;
-- produce bounded fast decisions where the profile’s timing analysis proves they
+- emit host packets through Host Incoming in the profile's `host_packet_format`;
+- produce bounded fast decisions where the profile's timing analysis proves they
   complete before the relevant deadline.
 
-Encoder and decoder share one CPU ISA. The workload is format conversion and control,
-not general arithmetic.
+Encoder and decoder may share one CPU ISA, but that is a working assumption, not a
+fixed instruction set.
 
-### Timed engines
+### Pin FSMs
 
-Timed engines are small programmable FSMs, not protocol-specific peripherals. Each
-engine has deterministic instruction timing, counters, a small programmable-microcode
-store and sufficient registers for its loaded routine.
+Pin FSMs are small programmable FSMs, not protocol-specific peripherals. Each engine has
+deterministic instruction timing, counters, a small programmable-microcode store and
+sufficient registers for its loaded routine. It interprets RX FIFO and TX FIFO entries
+according to the profile's `pin_fifo_format`.
 
-Generic timed operations include:
+Generic timed operations include (illustrative ideas, not frozen opcodes):
 
 - wait for ticks, edges, levels or flags;
 - drive or release outputs;
@@ -63,59 +70,24 @@ Generic timed operations include:
 A timed routine must always have an underflow, overflow, timeout and abort path. It
 must not block forever waiting for a CPU or accelerator that has failed to respond.
 
-## Shared CPU instruction set
+## ISA status
 
-One ISA is shared by the encoder and decoder CPUs. The exact encoding is not yet
-fixed, but the instruction set must cover these categories:
+No CPU or Pin FSM instruction encoding is frozen. The intent is that the coder CPUs and
+Pin FSMs eventually need generic capabilities such as data movement, field manipulation,
+bounded control flow, queue and mailbox access, accelerator control and error paths.
+The exact ISA form—shared CPU ISA, separate Pin FSM instruction formats, register
+models, encodings and cycle costs—remains an open spec-freeze decision.
 
-- load/store and stack or link-register operations;
-- register-to-register moves and comparisons;
-- bit test, set, clear and toggle;
-- bitfield extract and insert;
-- byte and word load/store through queue and memory interfaces;
-- shifts and rotates;
-- add/subtract and counter operations;
-- conditional branches and bounded loops;
-- subprogram call and return, or an equivalent control mechanism;
-- table and constant reads;
-- descriptor and mailbox access;
-- accelerator configuration, start, completion polling or interrupt/event handling;
-- halt, illegal-instruction and error behavior.
+## Memory and queue programming model
 
-The CPU must access stream queues through a defined back-pressure mechanism. Queue
-access may stall the CPU; it must not stall a timed engine that owns an external-wire
-deadline unless that behavior is explicitly part of the program's proof.
+CPU programs need access to instruction memory, constants and lookup tables, stream
+queues with defined back-pressure, descriptor and completion mailboxes, accelerator
+configuration and result registers, and optional scratch memory. Queue access may use
+the decoder/encoder cycle budget and must not be allowed to unboundedly stall a Pin FSM.
 
-If programs and lookup tables share one SRAM macro, the instruction-fetch and data-read
-scheduling policy must be specified. Any fetch conflict contributes to the CPU's
-worst-case execution time.
-
-## Timed-engine instruction set
-
-The timed engines use a separate deterministic ISA. Their instructions execute with
-fixed cycle costs except for explicit waits. A conceptual instruction set includes:
-
-| Operation | Purpose |
-|---|---|
-| `WAIT_TICK` | Delay for a programmed number of timing ticks |
-| `WAIT_EDGE` / `WAIT_LEVEL` | Wait for a sampled pin condition |
-| `WAIT_FLAG` | Wait a bounded time for a generic decision |
-| `DRIVE` / `RELEASE` | Set output values and output enables |
-| `SHIFT_OUT` | Emit a programmed number of items |
-| `SHIFT_IN` | Capture a programmed number of samples |
-| `POP_TX` / `PUSH_RX` | Access stream queues |
-| `READ_PINS` | Obtain a sampled input value |
-| `COMPARE_READBACK` | Compare observed and driven data |
-| `BRANCH` | Conditional or counted control flow |
-| `EMIT_EVENT` | Report completion, error or timing information |
-| `COMPLETE` / `ABORT` | End a routine in a defined state |
-
-Waiting instructions have deadlines or a specified timeout branch. There is no
-indefinite wait for a CPU, host or accelerator response.
-
-The engine program may select routines and read argument registers supplied by a
-transaction descriptor, but microcode is loaded as part of the profile rather than
-rewritten during every transaction.
+A table lookup must not silently conflict with instruction fetch; the memory map and
+arbitration policy are part of the CPU timing contract. Queue operations use the AMBA
+stream contract chosen at spec freeze.
 
 ## Accelerators
 
@@ -142,23 +114,42 @@ Sharing is allowed only after its arbitration and worst-case latency are specifi
 Other candidate generic accelerators include masked comparison, bit packing/unpacking,
 barrel shifting, timestamps and stream movement.
 
-## Memory and queue programming model
+## Configurable packet formats
 
-CPU programs need access to:
+Model 1 makes the host packet format and pin-FIFO entry format software-defined. Each
+profile carries two descriptors, interpreted by coder CPU software and Pin FSM microcode
+respectively. Hardware supplies fixed storage/handshake mechanics and the minimum
+sideband needed for safe queue and overflow behaviour.
 
-- instruction memory;
-- constants and lookup tables;
-- stream queues with defined back-pressure;
-- descriptor and completion mailboxes;
-- accelerator configuration and result registers;
-- optional scratch memory if the ISA requires it.
+The `host_packet_format` descriptor defines the packet format between the coder CPUs and
+the host, including:
 
-A table lookup must not silently conflict with instruction fetch. The memory map and
-arbitration policy are part of the CPU timing contract. Physical macros, widths and
-depths are spec-freeze decisions, not assumptions in this document.
+- framing, length and integrity handling;
+- byte order;
+- message class/opcode namespace and payload schema references;
+- channel, correlation ID and epoch fields;
+- status, truncation and event encodings;
+- timestamp unit, width and wrap rule;
+- maximum packet size and fragmentation behaviour;
+- flow-control/credit or ACK/NAK policy;
+- timeout and recovery rules.
 
-Queue operations use the AMBA stream contract chosen at spec freeze. The CPU may wait
-on a queue; timed-engine queue operations use their deterministic access rules.
+The `pin_fifo_format` descriptor defines the entry format between the Pin FSMs and the
+TX/RX FIFOs, including:
+
+- physical entry width, packing and byte/bit order;
+- data-field offsets and widths;
+- start, end, abort and continuation tags;
+- channel, transaction/event and status fields;
+- timestamp source, unit, width and wrap rule;
+- raw-capture packing where a profile uses raw capture;
+- watermark, burst and drop/truncation behaviour.
+
+The Loader writes both descriptors, read-backs or otherwise validates them, and refuses
+activation if any field is invalid or incompatible with the fixed FIFO width/depth or
+with the programs that will interpret it. Changing a packet format requires quiescing
+the affected coder CPUs and Pin FSMs and reloading/activating the profile; it is not a
+live runtime operation.
 
 ## Transaction descriptors and coordination
 
@@ -171,9 +162,11 @@ should identify:
 - counts and timing parameters;
 - completion-event destination;
 - optional absolute start tick;
-- fast-flag selector and timeout.
+- fast-flag selector and timeout;
+- packet/entry format context, if the descriptor needs to select among profiles or channels.
 
-Descriptors are mailbox records and may travel over AMBA. They are not frame buffers.
+Descriptors are mailbox records in Flags/Mailbox and may travel over AMBA. They are not
+frame buffers and do not override the profile's packet-format descriptors.
 
 Completion and exception events return at least:
 
@@ -187,35 +180,38 @@ A result is ignored unless its epoch and correlation still match the active oper
 ## Accelerator calls
 
 An accelerator call consists of configuration, zero or more data feeds, a finalise
-operation and a result read. Calls must be bounded and cannot silently stall a timed
-engine. If an accelerator is shared, the arbiter and its worst-case grant latency are
+operation and a result read. Calls must be bounded and cannot silently stall a Pin FSM.
+If an accelerator is shared, the arbiter and its worst-case grant latency are
 part of the timing proof.
 
-Generic fast results may feed the non-AMBA flag path. The decoder or accelerator must
-not infer protocol meaning; only the loaded program decides what a match, mismatch or
-CRC value means.
+Generic fast results may feed the non-AMBA flag path from the Decoder or Accelerators.
+They must not infer protocol meaning; only the loaded program decides what a match,
+mismatch or CRC value means.
 
 ## Loader and profile format
 
-The loader is the host-facing programming path. It must:
+The Loader is the host-facing programming path. It must:
 
-1. stop or quiesce the CPUs and timed engines concerned;
+1. stop or quiesce the Encoder/Decoder CPUs and Pin FSMs concerned;
 2. select the correct memory or configuration target;
-3. write encoder program, decoder program, timed-engine microcode, accelerator settings,
-   pin map and timing parameters;
+3. write Encoder program, Decoder program, timed-engine microcode, accelerator settings,
+   pin map, timing parameters, `host_packet_format` and `pin_fifo_format`;
 4. write version, profile identifier and integrity metadata;
-5. read back or otherwise validate the image;
+5. read back or otherwise validate the image and all packet-format descriptors;
 6. reset or initialise runtime state;
 7. release all participating blocks together at a defined boundary.
 
 Loader writes and runtime reads never overlap. The SRAM controller therefore needs a
-write/read source mux, not a performance arbiter.
+write/read source mux, not a performance arbiter. Packet-format descriptors are validated
+at the same quiescent boundary; they are not edited by programs during normal execution.
 
-The exact flash or host protocol is a project decision. It need not be a separate
-physical port if the host transport can carry profile messages.
+The profile manifest and Loader/bootstrap protocol are fixed. The exact flash or host
+transport is a project decision. It need not be a separate physical port if the host
+transport can carry profile messages, but the host must always be able to discover the
+configured `host_packet_format` and `pin_fifo_format` before activating the profile.
 
-The profile binary layout, addressing, endianness, integrity algorithm, and activation
-register are open spec-freeze decisions.
+The profile binary layout, addressing, endianness, packet-format descriptor schemas,
+integrity algorithm, and activation register are open spec-freeze decisions.
 
 ## Toolchain deliverables
 
@@ -224,23 +220,19 @@ must provide:
 
 - an assembler for the CPU ISA;
 - an assembler or assembler-like flow for timed-engine microcode;
-- a profile packager or linker that combines programs and configuration;
+- a profile packager or linker that combines programs, configuration and packet-format
+  descriptors;
+- tools or generated code for the fixed profile manifest and Loader/bootstrap protocol;
 - a reference CPU/engine model or simulator;
 - example programs for demonstrated protocols;
-- documentation describing the descriptor, queue, flag and accelerator contracts.
+- documentation describing the packet-format descriptors, descriptor, queue, flag and
+  accelerator contracts.
 
-The toolchain and reference model should use the same instruction tables as the RTL
-decoder so encoding and simulation cannot silently diverge.
+The toolchain and reference model should use the same instruction and packet-format
+tables as the RTL decoders so encoding, parsing and simulation cannot silently diverge.
 
-## Open programming decisions
+## Spec-freeze items
 
-- CPU ISA encoding, register count and calling convention;
-- timed-engine ISA encoding, microcode size and tick rules;
-- interrupt or polling policy for CPUs;
-- memory widths, depths and macro choices;
-- descriptor and mailbox binary formats;
-- queue and timestamp metadata widths;
-- profile container and integrity format;
-- accelerator set, CRC implementation and sharing policy;
-- assembler, simulator and example-program scope.
+The open programming decisions are tracked with the architecture freeze list in
+[`structure.md`](structure.md). No ISA or packet-format descriptor schema is frozen yet.
 
