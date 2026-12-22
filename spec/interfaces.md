@@ -1,152 +1,122 @@
 # Interfaces
 
-[`architecture.svg`](architecture.svg) is the canonical block diagram. This document
-defines the external host interface, internal AMBA boundaries, buffering and
-clock/reset rules, and the physical pin budget.
+How the blocks talk to each other, and what each can count on from its neighbours.
+[structure.md](structure.md) has the overview and [architecture.svg](architecture.svg) the picture.
 
-## Host interface
+## Host link
 
-UART is the host transport. Three concerns stay distinct:
+The host talks UART, and three things travel over it that are worth keeping apart:
 
-1. **Host transport bytes** move data across the host/chip boundary and handle clock
-   domain crossing.
-2. **Host packets** carry commands, stream data, completion status and events. Their
-   framing/layout come from the profile's `host_packet_format`.
-3. **Fixed manifest/Loader/bootstrap** is the host-visible format used to load, validate
-   and activate a profile and discover its configured runtime packet format.
+- **Bytes**, which the UART moves (and carries across clock domains).
+- **Host packets**: requests, replies, notifications. The profile decides their layout.
+- **Loading**: one fixed format used to load a profile and to ask it what formats it uses.
 
-The Host MCU on the Tiny Tapeout demo board is the natural host, but any documented
-host is acceptable. Exact UART pins, baud rate and optional flow control remain a
-spec-freeze decision.
+The host shouldn't need to know which protocol the chip is speaking. So packets are
+generic:
 
-### Host packet format
+- A **request** names a channel and a target, carries opaque bytes to send, says how many bytes to read back, and can ask to keep the bus held for a follow-up request.
+- A **reply** carries a status and the bytes that came back.
+- A **notification** reports data or events nobody asked for.
 
-Under model 1, the host packet format is supplied by the loaded
-`host_packet_format` descriptor and interpreted by coder CPU software. UART and the
-Host Incoming/Outgoing queues do not need protocol semantics to move bytes or packets.
+Protocol details (START and STOP, addressing bits, bit order) live in the CPU programs.
+The host still needs to know about the device it is talking to, such as its address and
+what the bytes mean. If a profile exposes timestamps, its descriptor says where they
+come from, how accurate they are and when they wrap.
 
-Typical packet kinds, when a profile needs them, include profile load/activate,
-transaction control, TX/RX data, events, completions, errors and raw capture.
+## Buses between blocks
 
-### Fixed manifest/bootstrap
+We've chosen AMBA for block interfaces (our choice, not a competition rule; the exact
+variants aren't fixed). A stream transfer needs a contract whatever the variant: beat
+width, tag bits, valid/ready, error and overflow signalling, ordering, reset behaviour.
 
-The host must always be able to parse one fixed manifest/bootstrap format. At minimum
-it identifies the profile, gives integrity metadata, references both runtime
-packet-format descriptors and drives Loader activation. It must let the host discover
-`host_packet_format` and `pin_fifo_format` before the loaded profile becomes active.
+Not on AMBA: the pin paths (drive, sample, readback), timing ticks, the fast-flag word,
+and external inputs after synchronisation.
 
-### Timestamps
+## Queues
 
-If timing is exposed, it must have explicit source, period/accuracy assumptions,
-absolute/relative semantics, width/wrap rule and channel/edge identity in the relevant
-`host_packet_format` or `pin_fifo_format` descriptor.
+Queues smooth over rate differences. They don't rescue a missed wire deadline. Every
+queue is bounded and has defined behaviour when full, empty or stale. A CPU that pops an
+empty queue or pushes a full one simply **stalls** until it can go on.
 
-## Internal AMBA boundaries
-
-AMBA is used at CPU, buffer, accelerator, mailbox and SRAM-controller boundaries. It is
-deliberate, not a competition rule. `architecture.svg` labels the main AMBA stream
-boundaries; a fuller boundary list is shown below.
-
-| Boundary | Traffic |
-|---|---|
-| Host Outgoing ⇄ Encoder CPU | Profile-formatted host packets / queued stream data |
-| Encoder CPU ⇄ TX FIFO | Protocol-program output entries and direction metadata |
-| RX FIFO ⇄ Decoder CPU | Profile-configured captured entries, framing metadata and events |
-| Decoder CPU ⇄ Host Incoming | Profile-formatted host packets / status and events |
-| CPU ⇄ Flags/Mailbox | Transaction descriptors and completion records |
-| CPU ⇄ SRAM controller | Instruction and constant/table reads |
-| Loader ⇄ SRAM controller | Program and profile writes while the CPU is quiescent |
-| Loader ⇄ packet-format/config targets | Host packet format and pin-FIFO format descriptors |
-| CPU ⇄ generic accelerator | Configuration, stream input and results |
-
-AMBA stream transfers need a contract independent of the chosen variant: beat width,
-start/end/abort/channel tags, valid/ready, error/overflow signaling, ordering/correlation
-and reset behaviour. The Loader/memory selection is a mux, not an arbiter.
-
-### Fast decision path
-
-The Decoder/Accelerator → Pin FSM path is not AMBA. It carries:
-
-- decision valid/value;
-- comparison result;
-- CRC final/match status;
-- readback mismatch;
-- timeout;
-- abort request.
-
-Flags must include sequence/epoch information and known worst-case latency. A Pin FSM
-must have a safe continuation when a flag is late, absent or stale. The
-`Flags/Mailbox` block also contains the descriptor/completion mailbox, which uses
-AMBA on the CPU side.
-
-## Buffers and queue contracts
-
-Queues exist to decouple rate-mismatched blocks. They do not make a missed wire
-deadline correct. All queues are bounded and must define full/overflow/truncation
-behaviour and stale-entry invalidation.
-
-| Queue | Direction | Format | Notes |
+| Queue | From → to | Layout | Worth knowing |
 |---|---|---|---|
-| Host Incoming | Host ← Decoder | `host_packet_format` | Bridges MCU transport and chip; may cross clock domains |
-| Host Outgoing | Host → Encoder | `host_packet_format` | Same, with defined priority/flow control for control packets |
-| TX FIFO | Encoder → Pin FSM | `pin_fifo_format` | Underflow must invoke a defined routine continuation |
-| RX FIFO | Pin FSM → Decoder | `pin_fifo_format` | External traffic cannot be back-pressured; overflow is reported/truncated |
+| Host Outgoing | Host → Encoder | `host_packet_format` | Shows a packet only once it's complete |
+| Host Incoming | Decoder → Host | `host_packet_format` | May cross clock domains |
+| TX FIFO | Encoder → Pin FSM | `pin_fifo_format` | Running dry triggers a defined fallback |
+| RX FIFO | Pin FSM → Decoder | `pin_fifo_format` | Can't push back on the pins, so it can overflow |
+| Command FIFO | Encoder → Pin FSM | Command word | Shared with Pin FSM microcode |
+| Mailbox | Encoder ⇄ Decoder | Profile-defined word | One FIFO each way; CPUs only |
 
-Packet and entry formats are profile-defined. Fixed hardware supplies width/depth and
-valid/ready/start/end/abort/overflow sideband. Payload/entry interpretation belongs to
-coder CPU software or Pin FSM microcode under the loaded profile. Format changes only
-take effect after quiescing and reloading/activating a profile.
+Entries are one register wide (32 bits for now). Hardware provides the width, depth,
+handshake and the tag bits below; what the bits mean belongs to software.
 
-Raw capture is an escape route for sniffing/debugging/unfamiliar line codes; it needs
-bounded buffering or an explicit capture window and explicit drop/truncation indication.
+### Tag bits
 
-### General queue rules
+Every entry travels with a few tag bits next to its data word. (The set is provisional
+and cheap to change once the Pin FSM side settles.)
 
-- Prefer one producer and one consumer.
-- Preserve transaction correlation across queues.
-- Never allow an unbounded stall in a path that owns a wire obligation.
+```
+   tag bits                               data word (32 bits)
+┌──────┬─────┬─────┬─────┬───────┐   ┌──────────────────────────────────┐
+│ LAST │ EVT │ ERR │ GAP │ VALID │ + │ payload; its type is in the word │
+└──────┴─────┴─────┴─────┴───────┘   └──────────────────────────────────┘
+```
 
-## Clocks, reset and CDC
+| Tag | Meaning |
+|---|---|
+| LAST | Ends a packet, transaction or burst |
+| EVENT | Not data; the word says what happened |
+| ERR | This entry looks wrong (parity, framing, bit-stuffing, coding) |
+| GAP | Entries were lost just before this one |
+| VALID | How many bytes of the last word are real |
 
-Prefer one chip clock with clock enables for programmable timing.
+The CPU also gets a "sticky" ERR and GAP that stay set until the first pop after a LAST.
+Facts about a whole transaction (done, aborted, counts) go in entries, not tags.
 
-- Host and chip clock domains use async FIFOs or a defined request/ack scheme; never
-  synchronise a multi-bit bus bit-by-bit.
-- Single-bit control signals use synchronisers as appropriate; external pin inputs use
-  the chosen synchronisation/oversampling rule before control decisions.
-- Reset is synchronous in the chip domain, released through a synchroniser where
-  required, and forces output enables to a safe state during reset, loading and profile
-  changes.
-- Profiles are volatile: after deselection/power loss, the host must reload and
-  activate a profile.
+### What the CPUs can count on
 
-CDC must be verified structurally and with randomised phase tests; gate-level
-simulation alone is not proof of CDC correctness.
+- Host Outgoing only shows a complete packet, and packet boundaries are marked.
+- Every Pin FSM transaction ends with exactly one EVENT entry carrying LAST, even after a timeout, abort or overflow.
+- A Mailbox entry is visible before the matching command reaches the Pin FSM.
+- After an ABORT entry the Pin FSM throws away TX entries up to LAST.
+- A held bus times out in the Pin FSM, which releases the bus and reports an unsolicited event.
+- Overflow never splits a packet (below).
 
-## Pin allocation
+### Overflow
 
-The device exposes 8 dedicated input pins, 8 dedicated output pins and 8 bidirectional
-pins, with clock/reset outside the 24 user pins.
+The RX FIFO can't tell the pins to wait, so it has to lose data tidily. If a push
+doesn't fit, it drops the rest of that packet *through its LAST*, then writes a single
+marker entry (GAP plus LAST; one slot is always kept free for it). The Decoder sees a
+short, properly closed packet marked GAP, so packet boundaries and Mailbox pairing
+stay in step. A marker with no Mailbox entry becomes an unsolicited event with GAP.
 
-The final 24-pin allocation is open. It must account for:
+```
+ pushed:  a1 a2 a3(LAST)   b1 b2 b3(LAST)     <- FIFO fills partway through b
+ stored:  a1 a2 a3(LAST)   [GAP+LAST]         <- b dropped, marker closes it
+```
 
-- UART host transport, with optional flow control;
-- profile loading through the fixed Loader/bootstrap path, including whether it reuses
-  the UART transport or uses a separate physical mode;
-- protocol input/output/bidirectional functions;
-- optional external clock input;
-- recovery and safe-state behaviour.
+## Fast flags
 
-Functions may share pins only through a documented mode switch. The pin mux must never
-allow two sources to drive one pad simultaneously, and profile or packet-format changes
-occur only while the relevant blocks are quiescent.
+Sometimes a Pin FSM needs a quick answer mid-transaction ("did the checksum match?").
+Each CPU has its own flag word, written through its `P3` port
+([coder-isa.md](coder-isa.md)) and read by the Pin FSMs. For now: four flags whose
+meaning the profile chooses, plus a four-bit epoch written together so they can't get
+out of step. The width is easy to widen.
 
-Digital outputs and bidirectional pads do not include protocol-specific electrical
-layers. Pull-ups, series resistors, transceivers, level shifting, magnetics and similar
-components belong on a documented Pmod or external board circuitry.
+```
+ 7      4 3      0
+┌────────┬────────┐
+│ epoch  │ flags  │
+└────────┴────────┘
+```
 
-## Spec-freeze items
+A Pin FSM ignores a flag whose epoch doesn't match its current operation, and always
+has a safe fallback for a flag that is late or missing. Flag latency is bounded and
+documented.
 
-The open, still-freeze decisions for this interface are tracked together with the
-architecture freeze list in [`structure.md`](structure.md).
+## Clocks, reset and pins
 
+- **Clock:** one chip clock, with enables for programmable timing.
+- **Crossings:** between host and chip domains use async FIFOs or request/ack, never single bits on a bus. One-bit controls use synchronisers; pin inputs follow a documented synchronisation or oversampling rule.
+- **Reset:** synchronous in the chip domain; outputs go to a safe state during reset, loading and profile changes.
+- **Pins:** 8 inputs, 8 outputs, 8 bidirectional, plus clock and reset. The allocation has to cover the host UART (optionally with flow control), profile loading, the protocol itself and recovery. A pin may do two jobs only through a documented mode switch, and the Pin MUX never lets two sources drive one pad. Pull-ups, transceivers and level shifters go on an external Pmod.
